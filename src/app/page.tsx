@@ -7,6 +7,8 @@ import { Badge } from '@/components/ui/badge';
 import { Progress } from '@/components/ui/progress';
 import { ScrollArea } from '@/components/ui/scroll-area';
 import { Separator } from '@/components/ui/separator';
+import { Switch } from '@/components/ui/switch';
+import { Label } from '@/components/ui/label';
 import { 
   Upload, 
   ArrowLeftRight, 
@@ -18,7 +20,8 @@ import {
   RefreshCw,
   Download,
   Eye,
-  FileType
+  FileType,
+  Code
 } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import * as diff from 'diff';
@@ -37,8 +40,10 @@ interface DocumentFile {
 interface DiffItem {
   type: 'added' | 'removed' | 'unchanged';
   value: string;
-  startLine: number;
-  endLine: number;
+  leftStartLine: number;
+  leftEndLine: number;
+  rightStartLine: number;
+  rightEndLine: number;
 }
 
 interface DiffResult {
@@ -114,7 +119,7 @@ async function parseFile(file: File): Promise<DocumentFile> {
   };
 }
 
-// 文档比对函数 - 改进版本，记录准确行号
+// 文档比对函数 - 改进版本，同时记录左右文档的行号
 function compareDocuments(doc1: DocumentFile, doc2: DocumentFile): DiffResult {
   const diffResult = diff.diffLines(doc1.content, doc2.content);
   
@@ -139,40 +144,67 @@ function compareDocuments(doc1: DocumentFile, doc2: DocumentFile): DiffResult {
       const startLine = rightLineNum;
       addedCount += lineCount;
       rightLineNum += lineCount;
+      // 新增内容：左侧没有对应行，右侧有行
       items.push({
         type: 'added',
         value: part.value,
-        startLine,
-        endLine: rightLineNum - 1
+        leftStartLine: leftLineNum, // 左侧当前行位置（用于定位参考）
+        leftEndLine: leftLineNum,
+        rightStartLine: startLine,
+        rightEndLine: rightLineNum - 1
       });
     } else if (part.removed) {
       const startLine = leftLineNum;
       removedCount += lineCount;
       leftLineNum += lineCount;
+      // 删除内容：左侧有行，右侧没有对应行
       items.push({
         type: 'removed',
         value: part.value,
-        startLine,
-        endLine: leftLineNum - 1
+        leftStartLine: startLine,
+        leftEndLine: leftLineNum - 1,
+        rightStartLine: rightLineNum, // 右侧当前行位置（用于定位参考）
+        rightEndLine: rightLineNum
       });
     } else {
+      const leftStart = leftLineNum;
+      const rightStart = rightLineNum;
       unchangedCount += lineCount;
       leftLineNum += lineCount;
       rightLineNum += lineCount;
       items.push({
         type: 'unchanged',
         value: part.value,
-        startLine: leftLineNum - lineCount,
-        endLine: leftLineNum - 1
+        leftStartLine: leftStart,
+        leftEndLine: leftLineNum - 1,
+        rightStartLine: rightStart,
+        rightEndLine: rightLineNum - 1
       });
     }
   });
 
-  // 计算相似度
-  const totalLines = doc1.lines.length + doc2.lines.length;
-  const similarityScore = totalLines > 0 
-    ? Math.round((unchangedCount * 2 / totalLines) * 100) 
-    : 0;
+  // 计算相似度 - 改进版本：只有完全相同才能得100%
+  // 使用更严格的算法：总差异行数 / 最大行数
+  const maxLines = Math.max(doc1.lines.length, doc2.lines.length);
+  const totalDiffLines = addedCount + removedCount;
+  
+  // 如果有任何差异，相似度 = (最大行数 - 差异行数) / 最大行数
+  // 但要确保不会超过100%
+  let similarityScore: number;
+  if (maxLines === 0) {
+    similarityScore = 100; // 两个空文档视为100%相似
+  } else if (totalDiffLines === 0 && doc1.lines.length === doc2.lines.length) {
+    similarityScore = 100; // 只有完全相同才能得100%
+  } else {
+    // 计算相似度：(相同行数 * 2) / (doc1行数 + doc2行数)
+    // 这种算法更公平，考虑了两个文档的总行数
+    const totalLines = doc1.lines.length + doc2.lines.length;
+    similarityScore = Math.round((unchangedCount * 2 / totalLines) * 100);
+    // 确保不超过99%，除非完全相同
+    if (similarityScore >= 100) {
+      similarityScore = 99;
+    }
+  }
 
   return {
     items,
@@ -201,11 +233,15 @@ const markdownStyles = {
 };
 
 // 文档内容渲染组件
-function DocumentContent({ docFile, highlightedLines }: { 
-  docFile: DocumentFile; 
+interface DocumentContentProps {
+  docFile: DocumentFile;
   highlightedLines?: { start: number; end: number; type: 'added' | 'removed' };
-}) {
-  if (docFile.type === 'Markdown') {
+  isMarkdownRaw?: boolean;
+}
+
+function DocumentContent({ docFile, highlightedLines, isMarkdownRaw }: DocumentContentProps) {
+  // Markdown 文件：根据开关决定渲染方式
+  if (docFile.type === 'Markdown' && !isMarkdownRaw) {
     return (
       <div className="p-4 prose prose-sm max-w-none dark:prose-invert">
         <ReactMarkdown 
@@ -237,7 +273,7 @@ function DocumentContent({ docFile, highlightedLines }: {
     );
   }
 
-  // 纯文本渲染（带行号和高亮）
+  // 纯文本渲染（带行号和高亮）- Markdown 纯文本模式也使用此渲染
   return (
     <div className="p-4">
       {docFile.lines.map((line, index) => {
@@ -277,6 +313,8 @@ interface FileUploaderProps {
   scrollRef: React.RefObject<HTMLDivElement | null>;
   highlightedLines?: { start: number; end: number; type: 'added' | 'removed' } | null;
   onScroll?: () => void;
+  isMarkdownRaw?: boolean;
+  onToggleMarkdown?: () => void;
 }
 
 function FileUploader({ 
@@ -285,7 +323,9 @@ function FileUploader({
   docFile,
   scrollRef,
   highlightedLines,
-  onScroll
+  onScroll,
+  isMarkdownRaw,
+  onToggleMarkdown
 }: FileUploaderProps) {
   const [isDragging, setIsDragging] = useState(false);
   const [isLoading, setIsLoading] = useState(false);
@@ -354,7 +394,21 @@ function FileUploader({
                 {docFile.type}
               </Badge>
             </div>
-            <div className="flex items-center gap-1">
+            <div className="flex items-center gap-2">
+              {/* Markdown 切换开关 */}
+              {docFile.type === 'Markdown' && onToggleMarkdown && (
+                <div className="flex items-center gap-1.5">
+                  <Switch
+                    checked={!isMarkdownRaw}
+                    onCheckedChange={onToggleMarkdown}
+                    className="h-5 w-9"
+                  />
+                  <Label className="text-xs cursor-pointer flex items-center gap-1">
+                    {!isMarkdownRaw ? <Eye className="h-3 w-3" /> : <Code className="h-3 w-3" />}
+                    {!isMarkdownRaw ? '富文本' : '源码'}
+                  </Label>
+                </div>
+              )}
               <Button 
                 variant="ghost" 
                 size="sm" 
@@ -391,6 +445,7 @@ function FileUploader({
             <DocumentContent 
               docFile={docFile} 
               highlightedLines={highlightedLines ?? undefined}
+              isMarkdownRaw={isMarkdownRaw}
             />
           </ScrollArea>
         </div>
@@ -448,7 +503,7 @@ function FileUploader({
 // 差异清单组件
 interface DiffPanelProps {
   diffResult: DiffResult | null;
-  onJumpToLine: (side: 'left' | 'right', diffItem: DiffItem) => void;
+  onJumpToLine: (diffItem: DiffItem) => void;
   leftDoc: DocumentFile | null;
   rightDoc: DocumentFile | null;
 }
@@ -532,7 +587,7 @@ function DiffPanel({
                   )}
                   onClick={() => {
                     setSelectedIndex(index);
-                    onJumpToLine(item.type === 'added' ? 'right' : 'left', item);
+                    onJumpToLine(item);
                   }}
                 >
                   <div className="flex items-center justify-between mb-2">
@@ -544,7 +599,9 @@ function DiffPanel({
                         {item.type === 'added' ? '新增' : '删除'}
                       </Badge>
                       <span className="text-xs text-muted-foreground">
-                        第 {item.startLine}-{item.endLine} 行
+                        {item.type === 'added' 
+                          ? `右: ${item.rightStartLine}-${item.rightEndLine}`
+                          : `左: ${item.leftStartLine}-${item.leftEndLine}`}
                       </span>
                     </div>
                     <Button 
@@ -553,7 +610,7 @@ function DiffPanel({
                       className="h-6 text-xs"
                       onClick={(e) => {
                         e.stopPropagation();
-                        onJumpToLine(item.type === 'added' ? 'right' : 'left', item);
+                        onJumpToLine(item);
                       }}
                     >
                       <ChevronRight className="h-3 w-3 mr-1" />
@@ -586,9 +643,14 @@ export default function DocumentComparePage() {
   const [isSyncScroll, setIsSyncScroll] = useState(true);
   const [highlightedLeft, setHighlightedLeft] = useState<{ start: number; end: number; type: 'added' | 'removed' } | null>(null);
   const [highlightedRight, setHighlightedRight] = useState<{ start: number; end: number; type: 'added' | 'removed' } | null>(null);
+  const [isLeftMarkdownRaw, setIsLeftMarkdownRaw] = useState(false);
+  const [isRightMarkdownRaw, setIsRightMarkdownRaw] = useState(false);
   
   const leftScrollRef = useRef<HTMLDivElement>(null);
   const rightScrollRef = useRef<HTMLDivElement>(null);
+  
+  // 防止同步滚动循环触发
+  const isScrollingSync = useRef(false);
 
   // 当两个文档都加载后自动比对
   useEffect(() => {
@@ -602,27 +664,43 @@ export default function DocumentComparePage() {
     }
   }, [leftDoc, rightDoc]);
 
-  // 同步滚动
-  const handleScroll = useCallback((side: 'left' | 'right') => {
-    if (!isSyncScroll) return;
+  // 同步滚动 - 改进版本，使用防抖和循环检测
+  const syncScroll = useCallback((source: 'left' | 'right') => {
+    if (!isSyncScroll || isScrollingSync.current) return;
     
-    const sourceRef = side === 'left' ? leftScrollRef : rightScrollRef;
-    const targetRef = side === 'left' ? rightScrollRef : leftScrollRef;
+    isScrollingSync.current = true;
     
-    if (!sourceRef.current || !targetRef.current) return;
+    const sourceRef = source === 'left' ? leftScrollRef : rightScrollRef;
+    const targetRef = source === 'left' ? rightScrollRef : leftScrollRef;
+    
+    if (!sourceRef.current || !targetRef.current) {
+      isScrollingSync.current = false;
+      return;
+    }
     
     const scrollArea = sourceRef.current.querySelector('[data-radix-scroll-area-viewport]');
     const targetScrollArea = targetRef.current.querySelector('[data-radix-scroll-area-viewport]');
     
-    if (!scrollArea || !targetScrollArea) return;
+    if (!scrollArea || !targetScrollArea) {
+      isScrollingSync.current = false;
+      return;
+    }
     
     const maxScroll = scrollArea.scrollHeight - scrollArea.clientHeight;
     const targetMaxScroll = targetScrollArea.scrollHeight - targetScrollArea.clientHeight;
     
-    if (maxScroll <= 0 || targetMaxScroll <= 0) return;
+    if (maxScroll <= 0 || targetMaxScroll <= 0) {
+      isScrollingSync.current = false;
+      return;
+    }
     
     const ratio = scrollArea.scrollTop / maxScroll;
     targetScrollArea.scrollTop = ratio * targetMaxScroll;
+    
+    // 延迟释放锁，防止循环触发
+    setTimeout(() => {
+      isScrollingSync.current = false;
+    }, 50);
   }, [isSyncScroll]);
 
   // 交换文档
@@ -632,7 +710,11 @@ export default function DocumentComparePage() {
     setRightDoc(temp);
     setHighlightedLeft(null);
     setHighlightedRight(null);
-  }, [leftDoc, rightDoc]);
+    // 同时交换 Markdown 显示模式
+    const tempRaw = isLeftMarkdownRaw;
+    setIsLeftMarkdownRaw(isRightMarkdownRaw);
+    setIsRightMarkdownRaw(tempRaw);
+  }, [leftDoc, rightDoc, isLeftMarkdownRaw, isRightMarkdownRaw]);
 
   // 清空文档
   const handleClear = useCallback(() => {
@@ -641,46 +723,77 @@ export default function DocumentComparePage() {
     setDiffResult(null);
     setHighlightedLeft(null);
     setHighlightedRight(null);
+    setIsLeftMarkdownRaw(false);
+    setIsRightMarkdownRaw(false);
   }, []);
 
-  // 定位到差异行 - 改进版本
-  const handleJumpToLine = useCallback((side: 'left' | 'right', diffItem: DiffItem) => {
-    const ref = side === 'left' ? leftScrollRef : rightScrollRef;
-    const setHighlight = side === 'left' ? setHighlightedLeft : setHighlightedRight;
-    
-    if (!ref.current) return;
-    
-    const scrollArea = ref.current.querySelector('[data-radix-scroll-area-viewport]');
-    if (!scrollArea) return;
-    
-    // 设置高亮（只有 added 或 removed 类型才会触发此函数）
-    if (diffItem.type === 'added' || diffItem.type === 'removed') {
-      setHighlight({
-        start: diffItem.startLine,
-        end: diffItem.endLine,
-        type: diffItem.type
+  // 定位到差异行 - 改进版本：两份文档同时滚动
+  const handleJumpToLine = useCallback((diffItem: DiffItem) => {
+    // 同时设置两份文档的高亮
+    if (diffItem.type === 'removed') {
+      setHighlightedLeft({
+        start: diffItem.leftStartLine,
+        end: diffItem.leftEndLine,
+        type: 'removed'
+      });
+      // 右侧定位到对应位置
+      setHighlightedRight({
+        start: diffItem.rightStartLine,
+        end: diffItem.rightEndLine,
+        type: 'removed' // 右侧没有这行，但显示位置参考
+      });
+    } else if (diffItem.type === 'added') {
+      setHighlightedRight({
+        start: diffItem.rightStartLine,
+        end: diffItem.rightEndLine,
+        type: 'added'
+      });
+      // 左侧定位到对应位置
+      setHighlightedLeft({
+        start: diffItem.leftStartLine,
+        end: diffItem.leftEndLine,
+        type: 'added' // 左侧没有这行，但显示位置参考
       });
     }
     
-    // 查找目标行元素
-    const targetLine = scrollArea.querySelector(`#line-${diffItem.startLine}`);
-    if (targetLine) {
-      targetLine.scrollIntoView({ behavior: 'smooth', block: 'center' });
-    } else {
-      // 如果没有找到行元素（Markdown 模式），则估算位置滚动
-      const doc = side === 'left' ? leftDoc : rightDoc;
-      if (doc) {
-        const lineHeight = 20; // 估算每行高度
-        const scrollTop = (diffItem.startLine - 5) * lineHeight;
-        scrollArea.scrollTop = Math.max(0, scrollTop);
+    // 滚动左侧文档
+    if (leftScrollRef.current) {
+      const leftScrollArea = leftScrollRef.current.querySelector('[data-radix-scroll-area-viewport]');
+      if (leftScrollArea) {
+        const targetLine = leftScrollArea.querySelector(`#line-${diffItem.leftStartLine}`);
+        if (targetLine) {
+          targetLine.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        } else {
+          // 如果没有找到行元素（Markdown 富文本模式），估算位置
+          const lineHeight = 20;
+          const scrollTop = (diffItem.leftStartLine - 5) * lineHeight;
+          leftScrollArea.scrollTop = Math.max(0, scrollTop);
+        }
+      }
+    }
+    
+    // 滚动右侧文档
+    if (rightScrollRef.current) {
+      const rightScrollArea = rightScrollRef.current.querySelector('[data-radix-scroll-area-viewport]');
+      if (rightScrollArea) {
+        const targetLine = rightScrollArea.querySelector(`#line-${diffItem.rightStartLine}`);
+        if (targetLine) {
+          targetLine.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        } else {
+          // 如果没有找到行元素（Markdown 富文本模式），估算位置
+          const lineHeight = 20;
+          const scrollTop = (diffItem.rightStartLine - 5) * lineHeight;
+          rightScrollArea.scrollTop = Math.max(0, scrollTop);
+        }
       }
     }
     
     // 3秒后清除高亮
     setTimeout(() => {
-      setHighlight(null);
+      setHighlightedLeft(null);
+      setHighlightedRight(null);
     }, 3000);
-  }, [leftDoc, rightDoc]);
+  }, []);
 
   return (
     <div className="h-screen flex flex-col bg-background overflow-hidden">
@@ -695,16 +808,17 @@ export default function DocumentComparePage() {
         </div>
         
         <div className="flex items-center gap-2">
-          <Button 
-            variant="outline"
-            size="sm"
-            onClick={() => setIsSyncScroll(!isSyncScroll)}
-            className={cn(isSyncScroll && "border-primary")}
-          >
-            <Eye className="h-4 w-4 mr-1" />
-            同步滚动
-            {isSyncScroll && <CheckCircle2 className="h-3 w-3 ml-1 text-primary" />}
-          </Button>
+          <div className="flex items-center gap-1.5">
+            <Switch
+              checked={isSyncScroll}
+              onCheckedChange={setIsSyncScroll}
+              className="h-5 w-9"
+            />
+            <Label className="text-xs cursor-pointer flex items-center gap-1">
+              <Eye className="h-3 w-3" />
+              同步滚动
+            </Label>
+          </div>
           
           <Button 
             variant="outline"
@@ -738,7 +852,9 @@ export default function DocumentComparePage() {
             docFile={leftDoc}
             scrollRef={leftScrollRef}
             highlightedLines={highlightedLeft}
-            onScroll={() => handleScroll('left')}
+            onScroll={() => syncScroll('left')}
+            isMarkdownRaw={isLeftMarkdownRaw}
+            onToggleMarkdown={() => setIsLeftMarkdownRaw(!isLeftMarkdownRaw)}
           />
         </div>
         
@@ -750,7 +866,9 @@ export default function DocumentComparePage() {
             docFile={rightDoc}
             scrollRef={rightScrollRef}
             highlightedLines={highlightedRight}
-            onScroll={() => handleScroll('right')}
+            onScroll={() => syncScroll('right')}
+            isMarkdownRaw={isRightMarkdownRaw}
+            onToggleMarkdown={() => setIsRightMarkdownRaw(!isRightMarkdownRaw)}
           />
         </div>
         

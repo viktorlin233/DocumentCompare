@@ -38,8 +38,9 @@ interface DocumentFile {
 }
 
 interface DiffItem {
-  type: 'added' | 'removed' | 'unchanged';
+  type: 'added' | 'removed' | 'modified' | 'unchanged';
   value: string;
+  oldValue?: string; // 用于修改类型，存储原文内容
   leftStartLine: number;
   leftEndLine: number;
   rightStartLine: number;
@@ -52,6 +53,7 @@ interface DiffResult {
   addedCount: number;
   removedCount: number;
   unchangedCount: number;
+  modifiedCount: number;
 }
 
 // PDF 解析函数
@@ -119,20 +121,23 @@ async function parseFile(file: File): Promise<DocumentFile> {
   };
 }
 
-// 文档比对函数 - 改进版本，同时记录左右文档的行号
+// 文档比对函数 - 改进版本，合并相邻的删除和新增为"修改"
 function compareDocuments(doc1: DocumentFile, doc2: DocumentFile): DiffResult {
   const diffResult = diff.diffLines(doc1.content, doc2.content);
   
   let addedCount = 0;
   let removedCount = 0;
   let unchangedCount = 0;
+  let modifiedCount = 0;
   
   let leftLineNum = 1;
   let rightLineNum = 1;
   
   const items: DiffItem[] = [];
   
-  diffResult.forEach((part) => {
+  // 处理差异结果，合并相邻的 removed 和 added 为 modified
+  for (let i = 0; i < diffResult.length; i++) {
+    const part = diffResult[i];
     const lines = part.value.split('\n');
     // 移除最后一个空行（如果原文本末尾有换行符）
     if (lines[lines.length - 1] === '' && lines.length > 1) {
@@ -140,33 +145,66 @@ function compareDocuments(doc1: DocumentFile, doc2: DocumentFile): DiffResult {
     }
     const lineCount = lines.length;
     
-    if (part.added) {
+    // 检查是否是相邻的 removed + added 组合（即修改）
+    if (part.removed && i + 1 < diffResult.length && diffResult[i + 1].added) {
+      const nextPart = diffResult[i + 1];
+      const nextLines = nextPart.value.split('\n');
+      if (nextLines[nextLines.length - 1] === '' && nextLines.length > 1) {
+        nextLines.pop();
+      }
+      const nextLineCount = nextLines.length;
+      
+      // 这是一个修改：左侧删除，右侧新增
+      const leftStart = leftLineNum;
+      const rightStart = rightLineNum;
+      
+      modifiedCount += Math.max(lineCount, nextLineCount);
+      removedCount += lineCount; // 原文中删除的行数
+      addedCount += nextLineCount; // 新文档中新增的行数
+      
+      leftLineNum += lineCount;
+      rightLineNum += nextLineCount;
+      
+      items.push({
+        type: 'modified',
+        value: nextPart.value, // 新内容
+        oldValue: part.value, // 原内容
+        leftStartLine: leftStart,
+        leftEndLine: leftLineNum - 1,
+        rightStartLine: rightStart,
+        rightEndLine: rightLineNum - 1
+      });
+      
+      // 跳过下一个 part（已处理）
+      i++;
+    } else if (part.added) {
+      // 纯新增（没有对应的删除）
       const startLine = rightLineNum;
       addedCount += lineCount;
       rightLineNum += lineCount;
-      // 新增内容：左侧没有对应行，右侧有行
       items.push({
         type: 'added',
         value: part.value,
-        leftStartLine: leftLineNum, // 左侧当前行位置（用于定位参考）
+        leftStartLine: leftLineNum,
         leftEndLine: leftLineNum,
         rightStartLine: startLine,
         rightEndLine: rightLineNum - 1
       });
     } else if (part.removed) {
+      // 纯删除（没有对应的新增）
       const startLine = leftLineNum;
       removedCount += lineCount;
       leftLineNum += lineCount;
-      // 删除内容：左侧有行，右侧没有对应行
       items.push({
         type: 'removed',
         value: part.value,
         leftStartLine: startLine,
         leftEndLine: leftLineNum - 1,
-        rightStartLine: rightLineNum, // 右侧当前行位置（用于定位参考）
+        rightStartLine: rightLineNum,
         rightEndLine: rightLineNum
       });
     } else {
+      // 未改变的内容
       const leftStart = leftLineNum;
       const rightStart = rightLineNum;
       unchangedCount += lineCount;
@@ -181,26 +219,20 @@ function compareDocuments(doc1: DocumentFile, doc2: DocumentFile): DiffResult {
         rightEndLine: rightLineNum - 1
       });
     }
-  });
+  }
 
-  // 计算相似度 - 改进版本：只有完全相同才能得100%
-  // 使用更严格的算法：总差异行数 / 最大行数
+  // 计算相似度 - 只有完全相同才能得100%
   const maxLines = Math.max(doc1.lines.length, doc2.lines.length);
   const totalDiffLines = addedCount + removedCount;
   
-  // 如果有任何差异，相似度 = (最大行数 - 差异行数) / 最大行数
-  // 但要确保不会超过100%
   let similarityScore: number;
   if (maxLines === 0) {
-    similarityScore = 100; // 两个空文档视为100%相似
+    similarityScore = 100;
   } else if (totalDiffLines === 0 && doc1.lines.length === doc2.lines.length) {
-    similarityScore = 100; // 只有完全相同才能得100%
+    similarityScore = 100;
   } else {
-    // 计算相似度：(相同行数 * 2) / (doc1行数 + doc2行数)
-    // 这种算法更公平，考虑了两个文档的总行数
     const totalLines = doc1.lines.length + doc2.lines.length;
     similarityScore = Math.round((unchangedCount * 2 / totalLines) * 100);
-    // 确保不超过99%，除非完全相同
     if (similarityScore >= 100) {
       similarityScore = 99;
     }
@@ -211,7 +243,8 @@ function compareDocuments(doc1: DocumentFile, doc2: DocumentFile): DiffResult {
     similarityScore,
     addedCount,
     removedCount,
-    unchangedCount
+    unchangedCount,
+    modifiedCount
   };
 }
 
@@ -235,7 +268,7 @@ const markdownStyles = {
 // 文档内容渲染组件
 interface DocumentContentProps {
   docFile: DocumentFile;
-  highlightedLines?: { start: number; end: number; type: 'added' | 'removed' };
+  highlightedLines?: { start: number; end: number; type: 'added' | 'removed' | 'modified' };
   isMarkdownRaw?: boolean;
 }
 
@@ -289,7 +322,8 @@ function DocumentContent({ docFile, highlightedLines, isMarkdownRaw }: DocumentC
             className={cn(
               "flex gap-3 py-0.5 hover:bg-muted/50 transition-colors",
               isHighlighted && highlightedLines.type === 'removed' && "bg-red-100 dark:bg-red-900/30",
-              isHighlighted && highlightedLines.type === 'added' && "bg-green-100 dark:bg-green-900/30"
+              isHighlighted && highlightedLines.type === 'added' && "bg-green-100 dark:bg-green-900/30",
+              isHighlighted && highlightedLines.type === 'modified' && "bg-yellow-100 dark:bg-yellow-900/30"
             )}
           >
             <span className="text-muted-foreground text-xs w-8 text-right select-none shrink-0">
@@ -311,7 +345,7 @@ interface FileUploaderProps {
   slot: 'left' | 'right';
   docFile: DocumentFile | null;
   scrollRef: React.RefObject<HTMLDivElement | null>;
-  highlightedLines?: { start: number; end: number; type: 'added' | 'removed' } | null;
+  highlightedLines?: { start: number; end: number; type: 'added' | 'removed' | 'modified' } | null;
   isMarkdownRaw?: boolean;
   onToggleMarkdown?: () => void;
 }
@@ -512,11 +546,74 @@ function DiffPanel({
   rightDoc
 }: DiffPanelProps) {
   const [selectedIndex, setSelectedIndex] = useState<number | null>(null);
+  const [aiSummary, setAiSummary] = useState<string>('');
+  const [isGeneratingSummary, setIsGeneratingSummary] = useState(false);
   
   const diffItems = useMemo(() => {
     if (!diffResult) return [];
     return diffResult.items.filter(item => item.type !== 'unchanged');
   }, [diffResult]);
+
+  // AI 总结功能
+  const generateSummary = useCallback(async () => {
+    if (!diffItems.length || !leftDoc || !rightDoc) return;
+    
+    setIsGeneratingSummary(true);
+    setAiSummary('');
+    
+    try {
+      const response = await fetch('/api/summarize', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          diffs: diffItems,
+          leftDocName: leftDoc.name,
+          rightDocName: rightDoc.name
+        })
+      });
+
+      if (!response.ok) {
+        throw new Error('请求失败');
+      }
+
+      const reader = response.body?.getReader();
+      const decoder = new TextDecoder();
+
+      if (!reader) {
+        throw new Error('无法读取响应');
+      }
+
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+
+        const chunk = decoder.decode(value);
+        const lines = chunk.split('\n');
+
+        for (const line of lines) {
+          if (line.startsWith('data: ')) {
+            const data = line.slice(6);
+            if (data === '[DONE]') continue;
+            
+            try {
+              const parsed = JSON.parse(data);
+              if (parsed.content) {
+                setAiSummary(prev => prev + parsed.content);
+              } else if (parsed.error) {
+                setAiSummary(`错误: ${parsed.error}`);
+              }
+            } catch {
+              // 忽略解析错误
+            }
+          }
+        }
+      }
+    } catch (error) {
+      setAiSummary('生成总结时发生错误，请稍后重试');
+    } finally {
+      setIsGeneratingSummary(false);
+    }
+  }, [diffItems, leftDoc, rightDoc]);
 
   if (!diffResult || !leftDoc || !rightDoc) {
     return (
@@ -533,6 +630,9 @@ function DiffPanel({
     <div className="h-full flex flex-col overflow-hidden">
       <div className="px-4 py-3 border-b bg-muted/30 shrink-0">
         <h3 className="font-semibold">文档差异分析</h3>
+        <p className="text-xs text-muted-foreground mt-1">
+          左侧为原文档，右侧为修改后文档
+        </p>
       </div>
       
       {/* 相似度概览 */}
@@ -556,6 +656,47 @@ function DiffPanel({
           </div>
         </CardContent>
       </Card>
+
+      {/* AI 总结按钮 */}
+      {diffItems.length > 0 && (
+        <div className="mx-4 mb-4 shrink-0">
+          <Button 
+            onClick={generateSummary}
+            disabled={isGeneratingSummary}
+            className="w-full"
+            variant="outline"
+          >
+            {isGeneratingSummary ? (
+              <>
+                <RefreshCw className="h-4 w-4 mr-2 animate-spin" />
+                正在生成总结...
+              </>
+            ) : (
+              <>
+                <AlertCircle className="h-4 w-4 mr-2" />
+                AI 概括总结
+              </>
+            )}
+          </Button>
+          
+          {/* AI 总结内容 */}
+          {aiSummary && (
+            <Card className="mt-3">
+              <CardHeader className="pb-2">
+                <CardTitle className="text-sm flex items-center gap-2">
+                  <CheckCircle2 className="h-4 w-4 text-primary" />
+                  AI 总结
+                </CardTitle>
+              </CardHeader>
+              <CardContent>
+                <div className="text-sm whitespace-pre-wrap">
+                  {aiSummary}
+                </div>
+              </CardContent>
+            </Card>
+          )}
+        </div>
+      )}
       
       <Separator className="shrink-0" />
       
@@ -580,6 +721,7 @@ function DiffPanel({
                     "p-3 rounded-lg border cursor-pointer hover:shadow-md transition-all",
                     item.type === 'added' && "bg-green-50 border-green-200 dark:bg-green-950 dark:border-green-800",
                     item.type === 'removed' && "bg-red-50 border-red-200 dark:bg-red-950 dark:border-red-800",
+                    item.type === 'modified' && "bg-yellow-50 border-yellow-200 dark:bg-yellow-950 dark:border-yellow-800",
                     selectedIndex === index && "ring-2 ring-primary"
                   )}
                   onClick={() => {
@@ -590,15 +732,17 @@ function DiffPanel({
                   <div className="flex items-center justify-between mb-2">
                     <div className="flex items-center gap-2">
                       <Badge 
-                        variant={item.type === 'added' ? 'default' : 'destructive'}
+                        variant={item.type === 'added' ? 'default' : item.type === 'removed' ? 'destructive' : 'secondary'}
                         className="text-xs"
                       >
-                        {item.type === 'added' ? '新增' : '删除'}
+                        {item.type === 'added' ? '新增' : item.type === 'removed' ? '删除' : '修改'}
                       </Badge>
                       <span className="text-xs text-muted-foreground">
                         {item.type === 'added' 
-                          ? `右: ${item.rightStartLine}-${item.rightEndLine}`
-                          : `左: ${item.leftStartLine}-${item.leftEndLine}`}
+                          ? `新文档: ${item.rightStartLine}-${item.rightEndLine}`
+                          : item.type === 'removed'
+                          ? `原文档: ${item.leftStartLine}-${item.leftEndLine}`
+                          : `原文档: ${item.leftStartLine}-${item.leftEndLine} → 新文档: ${item.rightStartLine}-${item.rightEndLine}`}
                       </span>
                     </div>
                     <Button 
@@ -617,10 +761,13 @@ function DiffPanel({
                   <div className={cn(
                     "text-sm font-mono whitespace-pre-wrap line-clamp-3",
                     item.type === 'added' && "text-green-700 dark:text-green-300",
-                    item.type === 'removed' && "text-red-700 dark:text-red-300"
+                    item.type === 'removed' && "text-red-700 dark:text-red-300",
+                    item.type === 'modified' && "text-yellow-700 dark:text-yellow-300"
                   )}>
-                    {item.value.slice(0, 150)}
-                    {item.value.length > 150 && '...'}
+                    {item.type === 'modified' 
+                      ? `原: ${item.oldValue?.slice(0, 80)}...\n新: ${item.value.slice(0, 80)}...`
+                      : item.value.slice(0, 150)}
+                    {(item.type !== 'modified' && item.value.length > 150) && '...'}
                   </div>
                 </div>
               ))}
@@ -638,8 +785,8 @@ export default function DocumentComparePage() {
   const [rightDoc, setRightDoc] = useState<DocumentFile | null>(null);
   const [diffResult, setDiffResult] = useState<DiffResult | null>(null);
   const [isSyncScroll, setIsSyncScroll] = useState(true);
-  const [highlightedLeft, setHighlightedLeft] = useState<{ start: number; end: number; type: 'added' | 'removed' } | null>(null);
-  const [highlightedRight, setHighlightedRight] = useState<{ start: number; end: number; type: 'added' | 'removed' } | null>(null);
+  const [highlightedLeft, setHighlightedLeft] = useState<{ start: number; end: number; type: 'added' | 'removed' | 'modified' } | null>(null);
+  const [highlightedRight, setHighlightedRight] = useState<{ start: number; end: number; type: 'added' | 'removed' | 'modified' } | null>(null);
   const [isLeftMarkdownRaw, setIsLeftMarkdownRaw] = useState(false);
   const [isRightMarkdownRaw, setIsRightMarkdownRaw] = useState(false);
   
@@ -761,11 +908,10 @@ export default function DocumentComparePage() {
         end: diffItem.leftEndLine,
         type: 'removed'
       });
-      // 右侧定位到对应位置
       setHighlightedRight({
         start: diffItem.rightStartLine,
         end: diffItem.rightEndLine,
-        type: 'removed' // 右侧没有这行，但显示位置参考
+        type: 'removed'
       });
     } else if (diffItem.type === 'added') {
       setHighlightedRight({
@@ -773,11 +919,22 @@ export default function DocumentComparePage() {
         end: diffItem.rightEndLine,
         type: 'added'
       });
-      // 左侧定位到对应位置
       setHighlightedLeft({
         start: diffItem.leftStartLine,
         end: diffItem.leftEndLine,
-        type: 'added' // 左侧没有这行，但显示位置参考
+        type: 'added'
+      });
+    } else if (diffItem.type === 'modified') {
+      // 修改类型：左侧高亮原文（红色），右侧高亮新内容（绿色）
+      setHighlightedLeft({
+        start: diffItem.leftStartLine,
+        end: diffItem.leftEndLine,
+        type: 'modified'
+      });
+      setHighlightedRight({
+        start: diffItem.rightStartLine,
+        end: diffItem.rightEndLine,
+        type: 'modified'
       });
     }
     

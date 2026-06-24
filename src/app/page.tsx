@@ -312,7 +312,6 @@ interface FileUploaderProps {
   docFile: DocumentFile | null;
   scrollRef: React.RefObject<HTMLDivElement | null>;
   highlightedLines?: { start: number; end: number; type: 'added' | 'removed' } | null;
-  onScroll?: () => void;
   isMarkdownRaw?: boolean;
   onToggleMarkdown?: () => void;
 }
@@ -323,7 +322,6 @@ function FileUploader({
   docFile,
   scrollRef,
   highlightedLines,
-  onScroll,
   isMarkdownRaw,
   onToggleMarkdown
 }: FileUploaderProps) {
@@ -440,7 +438,6 @@ function FileUploader({
           <ScrollArea 
             className="flex-1 overflow-auto"
             ref={scrollRef}
-            onScroll={onScroll}
           >
             <DocumentContent 
               docFile={docFile} 
@@ -650,7 +647,13 @@ export default function DocumentComparePage() {
   const rightScrollRef = useRef<HTMLDivElement>(null);
   
   // 防止同步滚动循环触发
-  const isScrollingSync = useRef(false);
+  const isSyncingScroll = useRef(false);
+  
+  // 保存事件处理函数引用用于清理
+  const scrollHandlersRef = useRef<{
+    leftHandler: (() => void) | null;
+    rightHandler: (() => void) | null;
+  }>({ leftHandler: null, rightHandler: null });
 
   // 当两个文档都加载后自动比对
   useEffect(() => {
@@ -664,44 +667,66 @@ export default function DocumentComparePage() {
     }
   }, [leftDoc, rightDoc]);
 
-  // 同步滚动 - 改进版本，使用防抖和循环检测
-  const syncScroll = useCallback((source: 'left' | 'right') => {
-    if (!isSyncScroll || isScrollingSync.current) return;
-    
-    isScrollingSync.current = true;
-    
-    const sourceRef = source === 'left' ? leftScrollRef : rightScrollRef;
-    const targetRef = source === 'left' ? rightScrollRef : leftScrollRef;
-    
-    if (!sourceRef.current || !targetRef.current) {
-      isScrollingSync.current = false;
+  // 同步滚动 - 使用 useEffect 监听滚动事件，同样的滚动长度
+  useEffect(() => {
+    // 清理之前的监听器
+    const cleanupPrevious = () => {
+      const leftViewport = leftScrollRef.current?.querySelector('[data-radix-scroll-area-viewport]') as HTMLDivElement | null;
+      const rightViewport = rightScrollRef.current?.querySelector('[data-radix-scroll-area-viewport]') as HTMLDivElement | null;
+      
+      if (leftViewport && scrollHandlersRef.current.leftHandler) {
+        leftViewport.removeEventListener('scroll', scrollHandlersRef.current.leftHandler);
+      }
+      if (rightViewport && scrollHandlersRef.current.rightHandler) {
+        rightViewport.removeEventListener('scroll', scrollHandlersRef.current.rightHandler);
+      }
+    };
+
+    cleanupPrevious();
+
+    if (!isSyncScroll || !leftDoc || !rightDoc) {
+      scrollHandlersRef.current = { leftHandler: null, rightHandler: null };
       return;
     }
-    
-    const scrollArea = sourceRef.current.querySelector('[data-radix-scroll-area-viewport]');
-    const targetScrollArea = targetRef.current.querySelector('[data-radix-scroll-area-viewport]');
-    
-    if (!scrollArea || !targetScrollArea) {
-      isScrollingSync.current = false;
-      return;
-    }
-    
-    const maxScroll = scrollArea.scrollHeight - scrollArea.clientHeight;
-    const targetMaxScroll = targetScrollArea.scrollHeight - targetScrollArea.clientHeight;
-    
-    if (maxScroll <= 0 || targetMaxScroll <= 0) {
-      isScrollingSync.current = false;
-      return;
-    }
-    
-    const ratio = scrollArea.scrollTop / maxScroll;
-    targetScrollArea.scrollTop = ratio * targetMaxScroll;
-    
-    // 延迟释放锁，防止循环触发
-    setTimeout(() => {
-      isScrollingSync.current = false;
-    }, 50);
-  }, [isSyncScroll]);
+
+    // 延迟设置监听器，确保 DOM 已渲染
+    const setupTimer = setTimeout(() => {
+      if (!leftScrollRef.current || !rightScrollRef.current) return;
+
+      const leftViewport = leftScrollRef.current.querySelector('[data-radix-scroll-area-viewport]') as HTMLDivElement | null;
+      const rightViewport = rightScrollRef.current.querySelector('[data-radix-scroll-area-viewport]') as HTMLDivElement | null;
+
+      if (!leftViewport || !rightViewport) return;
+
+      const handleLeftScroll = () => {
+        if (isSyncingScroll.current) return;
+        isSyncingScroll.current = true;
+        rightViewport.scrollTop = leftViewport.scrollTop;
+        requestAnimationFrame(() => {
+          isSyncingScroll.current = false;
+        });
+      };
+
+      const handleRightScroll = () => {
+        if (isSyncingScroll.current) return;
+        isSyncingScroll.current = true;
+        leftViewport.scrollTop = rightViewport.scrollTop;
+        requestAnimationFrame(() => {
+          isSyncingScroll.current = false;
+        });
+      };
+
+      leftViewport.addEventListener('scroll', handleLeftScroll);
+      rightViewport.addEventListener('scroll', handleRightScroll);
+
+      scrollHandlersRef.current = { leftHandler: handleLeftScroll, rightHandler: handleRightScroll };
+    }, 150);
+
+    return () => {
+      clearTimeout(setupTimer);
+      cleanupPrevious();
+    };
+  }, [isSyncScroll, leftDoc, rightDoc]);
 
   // 交换文档
   const handleSwap = useCallback(() => {
@@ -852,7 +877,6 @@ export default function DocumentComparePage() {
             docFile={leftDoc}
             scrollRef={leftScrollRef}
             highlightedLines={highlightedLeft}
-            onScroll={() => syncScroll('left')}
             isMarkdownRaw={isLeftMarkdownRaw}
             onToggleMarkdown={() => setIsLeftMarkdownRaw(!isLeftMarkdownRaw)}
           />
@@ -866,7 +890,6 @@ export default function DocumentComparePage() {
             docFile={rightDoc}
             scrollRef={rightScrollRef}
             highlightedLines={highlightedRight}
-            onScroll={() => syncScroll('right')}
             isMarkdownRaw={isRightMarkdownRaw}
             onToggleMarkdown={() => setIsRightMarkdownRaw(!isRightMarkdownRaw)}
           />

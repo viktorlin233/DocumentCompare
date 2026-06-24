@@ -47,6 +47,8 @@ const eslintConfig = defineConfig([
     'dist/**',
     // Script files (CommonJS):
     'scripts/**/*.js',
+    // Third-party worker files:
+    'public/**/*.mjs',
   ]),
 ]);
 
